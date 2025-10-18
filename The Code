@@ -1,0 +1,240 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Real-Time Hand Pose Detector</title>
+    <!-- Load Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- Load required MediaPipe libraries via CDN -->
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands"></script>
+    <style>
+        /* Define a container for the video and canvas to make them stack */
+        .video-container {
+            position: relative;
+            width: 100%;
+            max-width: 600px;
+            margin: 0 auto;
+            border-radius: 1rem;
+            box-shadow: 0 20px 25px -5px rgba(0, 0, 0, 0.1), 0 10px 10px -5px rgba(0, 0, 0, 0.04);
+            overflow: hidden;
+        }
+
+        /* The video element itself */
+        #video-feed {
+            display: block;
+            width: 100%;
+            transform: scaleX(-1); /* Flip video horizontally for mirror effect */
+        }
+
+        /* The canvas overlay for drawing landmarks */
+        #canvas-overlay {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            transform: scaleX(-1); /* Flip the drawing to match the video */
+        }
+    </style>
+</head>
+<body class="bg-gray-100 min-h-screen p-4 flex flex-col items-center font-sans">
+
+    <div class="max-w-6xl w-full text-center mb-6">
+        <h1 class="text-4xl font-extrabold text-blue-800 tracking-tight mb-2">
+            Real-Time Hand Pose Detector
+        </h1>
+        <p class="text-gray-600 text-lg">
+            Detects your hand pose and visualizes landmarks using MediaPipe.
+        </p>
+    </div>
+
+    <div class="w-full max-w-2xl space-y-4">
+        <!-- Main Container for Video and Canvas -->
+        <div class="video-container">
+            <!-- Video element to display the camera feed -->
+            <video id="video-feed" class="w-full h-auto" autoplay playsinline></video>
+            <!-- Canvas element to draw the detected landmarks -->
+            <canvas id="canvas-overlay"></canvas>
+        </div>
+
+        <!-- Status Messages -->
+        <div id="status-message" class="p-3 bg-white rounded-xl shadow-md text-sm text-gray-700 text-center transition-colors duration-300">
+            Waiting for camera access...
+        </div>
+
+        <!-- Gesture Status -->
+        <div id="gesture-status" class="p-4 bg-blue-100 border border-blue-300 rounded-xl shadow-inner text-center font-semibold text-lg text-blue-800 transition-colors duration-300">
+            Current Pose: <span id="current-gesture-display">No Hand Detected</span>
+        </div>
+    </div>
+
+    <script>
+        (function() {
+            const videoElement = document.getElementById('video-feed');
+            const canvasElement = document.getElementById('canvas-overlay');
+            const statusMessage = document.getElementById('status-message');
+            const gestureDisplay = document.getElementById('current-gesture-display');
+            const canvasCtx = canvasElement.getContext('2d');
+            const videoConstraints = {
+                facingMode: 'user',
+                width: { ideal: 640 },
+                height: { ideal: 480 }
+            };
+
+            let currentGesture = 'No Hand Detected';
+
+            // Function to calculate Euclidean distance between two landmarks (normalized coordinates)
+            function distance(l1, l2) {
+                return Math.sqrt(Math.pow(l1.x - l2.x, 2) + Math.pow(l1.y - l2.y, 2) + Math.pow(l1.z - l2.z, 2));
+            }
+
+            // Function to check if a finger is curled
+            function isCurled(landmarks, tip_id, pip_id) {
+                const THRESHOLD = 0.05; // Tolerance
+                // Check if the tip landmark is lower (higher Y-value) than the PIP landmark
+                return landmarks[tip_id].y > landmarks[pip_id].y + THRESHOLD;
+            }
+
+            // Simple gesture detection based on finger states
+            function detectGesture(landmarks) {
+                if (!landmarks || landmarks.length < 21) return 'No Hand';
+
+                // Finger indices: 8 (Index Tip), 12 (Middle Tip), 16 (Ring Tip), 20 (Pinky Tip)
+                // PIP indices: 6, 10, 14, 18
+                const indexCurled = isCurled(landmarks, 8, 6);
+                const middleCurled = isCurled(landmarks, 12, 10);
+                const ringCurled = isCurled(landmarks, 16, 14);
+                const pinkyCurled = isCurled(landmarks, 20, 18);
+
+                // Thumb Check: Thumb tip (4) is further away from the palm base (0) than the index MCP (5)
+                const thumbToWrist = distance(landmarks[4], landmarks[0]);
+                const indexMcpToWrist = distance(landmarks[5], landmarks[0]);
+                const isThumbExtended = thumbToWrist > indexMcpToWrist * 0.8;
+                const isThumbUp = landmarks[4].y < landmarks[3].y; // Thumb tip is above its DIP joint
+
+                // 1. Fist: All four main fingers are curled
+                if (indexCurled && middleCurled && ringCurled && pinkyCurled) {
+                    return 'Fist';
+                }
+
+                // 2. Open Hand / Palm: All fingers extended
+                if (!indexCurled && !middleCurled && !ringCurled && !pinkyCurled && isThumbExtended) {
+                    return 'Open Hand (Palm)';
+                }
+
+                // 3. Peace/V-Sign: Index and Middle extended, others curled
+                if (!indexCurled && !middleCurled && ringCurled && pinkyCurled && isThumbExtended) {
+                    return 'Peace Sign (V)';
+                }
+
+                // 4. Pointing: Index extended, others curled
+                if (!indexCurled && middleCurled && ringCurled && pinkyCurled && isThumbExtended) {
+                    return 'Pointing (Index)';
+                }
+
+                // 5. Thumbs Up: Thumb extended/up, others curled
+                if (isThumbExtended && isThumbUp && indexCurled && middleCurled && ringCurled && pinkyCurled) {
+                    return 'Thumbs Up';
+                }
+
+                // 6. Okay/Ring: Index tip (8) close to Thumb tip (4)
+                if (distance(landmarks[4], landmarks[8]) < 0.05 && middleCurled && ringCurled && pinkyCurled) {
+                    return 'OK Sign (Ring)';
+                }
+
+                return 'Unknown Gesture';
+            }
+
+
+            // Hand Detection Results Handler
+            function onResults(results) {
+                const videoWidth = videoElement.videoWidth;
+                const videoHeight = videoElement.videoHeight;
+
+                canvasElement.width = videoWidth;
+                canvasElement.height = videoHeight;
+
+                canvasCtx.save();
+                canvasCtx.clearRect(0, 0, canvasElement.width, canvasElement.height);
+
+                if (results.multiHandLandmarks && results.multiHandLandmarks.length > 0) {
+                    const handCount = results.multiHandLandmarks.length;
+                    statusMessage.textContent = `${handCount} hand${handCount !== 1 ? 's' : ''} detected.`;
+                    statusMessage.classList.remove('bg-white', 'text-gray-700', 'bg-red-200', 'text-red-800');
+                    statusMessage.classList.add('bg-green-200', 'text-green-800');
+
+                    // Process only the first detected hand for gesture recognition
+                    const landmarks = results.multiHandLandmarks[0];
+                    currentGesture = detectGesture(landmarks);
+                    gestureDisplay.textContent = currentGesture;
+
+                    for (const lm of results.multiHandLandmarks) {
+                        // Draw the connections between landmarks (skeleton)
+                        window.drawConnectors(canvasCtx, lm, window.HAND_CONNECTIONS, { color: '#0070F3', lineWidth: 5 });
+
+                        // Draw the individual landmarks (points)
+                        window.drawLandmarks(canvasCtx, lm, {
+                            color: '#FF4D4D',
+                            lineWidth: 2,
+                            radius: 5
+                        });
+                    }
+                } else {
+                    // No hands detected
+                    currentGesture = 'No Hand Detected';
+                    gestureDisplay.textContent = currentGesture;
+                    statusMessage.textContent = 'Camera running. Please show your hand.';
+                    statusMessage.classList.remove('bg-green-200', 'text-green-800', 'bg-red-200', 'text-red-800');
+                    statusMessage.classList.add('bg-white', 'text-gray-700');
+                }
+
+                canvasCtx.restore();
+            }
+
+            // Initialize MediaPipe Hands and Camera
+            const hands = new Hands({
+                locateFile: (file) => {
+                    return `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`;
+                }
+            });
+
+            hands.setOptions({
+                maxNumHands: 1,
+                modelComplexity: 1,
+                minDetectionConfidence: 0.7,
+                minTrackingConfidence: 0.7
+            });
+
+            hands.onResults(onResults);
+
+            function setupCamera() {
+                const camera = new Camera(videoElement, {
+                    onFrame: async () => {
+                        await hands.send({ image: videoElement });
+                    },
+                    width: videoConstraints.width.ideal,
+                    height: videoConstraints.height.ideal
+                });
+
+                camera.start()
+                    .then(() => {
+                        statusMessage.textContent = 'Camera initialized. Looking for hands...';
+                    })
+                    .catch((error) => {
+                        console.error('Camera startup failed:', error);
+                        statusMessage.textContent = 'ERROR: Failed to start camera. Please ensure permissions are granted.';
+                        statusMessage.classList.remove('bg-white', 'text-gray-700');
+                        statusMessage.classList.add('bg-red-200', 'text-red-800');
+                    });
+            }
+
+            // Start the application setup
+            window.onload = setupCamera;
+
+        })();
+    </script>
+</body>
+</html>
